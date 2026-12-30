@@ -1,0 +1,6 @@
+{
+  "name": "Państwa Miasta — Retro Notes",
+  "description": "Klasyczna polska gra słowna Państwa Miasta w klimacie ciepłego zeszytu w kratkę — solo z botami, podawanie urządzenia, pokoje online na kod, konektor Bluetooth, własne kategorie i lokalny ranking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
