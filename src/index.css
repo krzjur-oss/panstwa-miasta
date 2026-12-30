@@ -46,7 +46,7 @@
   background-color: #dfd3c1;
   background-image:
     linear-gradient(rgba(223, 211, 193, 0.68), rgba(212, 198, 178, 0.78)),
-    url("/src/assets/images/desk_wood_surface_1798635928377.jpg");
+    url("./assets/images/desk_wood_surface_1798635928377.jpg");
   background-size: cover;
   background-position: center;
   background-attachment: fixed;

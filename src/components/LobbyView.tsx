@@ -11,8 +11,10 @@ import {
   Wifi,
 } from 'lucide-react';
 import { useState } from 'react';
+import heroNotebookImg from '../assets/images/hero_retro_notebook_1798635928060.jpg';
 import { useOnlineStatus } from '../hooks/useOnlineStatus.ts';
 import { getBluetoothSupport } from '../lib/bluetooth.ts';
+import { isStaticHostingWithoutBackend } from '../lib/onlineClient.ts';
 import {
   BotDifficulty,
   Category,
@@ -116,6 +118,8 @@ export function LobbyView({
 
   const btSupport = getBluetoothSupport();
   const isOnline = useOnlineStatus();
+  const onlineUnavailableOnStatic = isStaticHostingWithoutBackend();
+  const canUseOnlineRooms = isOnline && !onlineUnavailableOnStatic;
 
   const toggleCategory = (catId: string) => {
     const exists = config.categoryIds.includes(catId);
@@ -215,7 +219,7 @@ export function LobbyView({
           <div className="relative h-64 lg:h-full min-h-[240px] w-full overflow-hidden rounded-md border border-[rgba(35,39,46,0.14)] bg-[#E6DDD0]">
             {!heroImgFailed ? (
               <img
-                src="/src/assets/images/hero_retro_notebook_1798635928060.jpg"
+                src={heroNotebookImg}
                 alt="Klasyczny zeszyt w kratkę z granatowym piórem wiecznym i stoperem na drewnianym biurku"
                 referrerPolicy="no-referrer"
                 onError={() => setHeroImgFailed(true)}
@@ -503,6 +507,41 @@ export function LobbyView({
                     .
                   </p>
                 )}
+                {onlineUnavailableOnStatic && (
+                  <p className="text-xs font-medium text-[#9A6314] pt-1">
+                    Na statycznym hostingu GitHub Pages brak serwera pokojów
+                    online. Graj lokalnie w trybach{' '}
+                    <button
+                      type="button"
+                      onClick={() => onChangeConfig({ ...config, mode: 'solo' })}
+                      className="underline font-semibold"
+                    >
+                      Solo z botami
+                    </button>
+                    ,{' '}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeConfig({ ...config, mode: 'pass-and-play' })
+                      }
+                      className="underline font-semibold"
+                    >
+                      Podaj urządzenie
+                    </button>{' '}
+                    albo{' '}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeConfig({ ...config, mode: 'bluetooth' })
+                      }
+                      className="underline font-semibold"
+                    >
+                      Bluetooth
+                    </button>{' '}
+                    (lub ustaw własny serwer WebSocket w zmiennej{' '}
+                    <code className="font-mono">VITE_WS_URL</code>).
+                  </p>
+                )}
                 {onlineError && (
                   <p className="text-xs font-medium text-[#B9382C] pt-1">
                     {onlineError}
@@ -513,7 +552,7 @@ export function LobbyView({
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  disabled={onlineConnecting || !isOnline}
+                  disabled={onlineConnecting || !canUseOnlineRooms}
                   onClick={onCreateOnlineRoom}
                   className="rounded-md bg-[#1E4D8C] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#173D70] disabled:opacity-50 whitespace-nowrap"
                 >
@@ -523,7 +562,7 @@ export function LobbyView({
                   <input
                     type="text"
                     maxLength={5}
-                    disabled={!isOnline}
+                    disabled={!canUseOnlineRooms}
                     value={joinCode}
                     onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                     placeholder="KOD 5"
@@ -531,7 +570,11 @@ export function LobbyView({
                   />
                   <button
                     type="button"
-                    disabled={onlineConnecting || !isOnline || joinCode.trim().length < 4}
+                    disabled={
+                      onlineConnecting ||
+                      !canUseOnlineRooms ||
+                      joinCode.trim().length < 4
+                    }
                     onClick={() => onJoinOnlineRoom(joinCode)}
                     className="rounded-md border border-[#23272E] px-4 py-2 text-sm font-semibold text-[#23272E] hover:bg-[#EFE9DC] disabled:opacity-40 whitespace-nowrap"
                   >

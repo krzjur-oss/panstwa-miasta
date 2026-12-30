@@ -11,6 +11,17 @@ const MAX_RECONNECT_ATTEMPTS = 6;
 const BASE_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 16000;
 
+export function getConfiguredWsUrl(): string {
+  const configured = import.meta.env.VITE_WS_URL;
+  return typeof configured === 'string' ? configured.trim() : '';
+}
+
+export function isStaticHostingWithoutBackend(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (getConfiguredWsUrl()) return false;
+  return window.location.hostname.endsWith('.github.io');
+}
+
 export class OnlineRoomClient {
   private ws: WebSocket | null = null;
   private listener: Listener;
@@ -28,6 +39,8 @@ export class OnlineRoomClient {
   }
 
   private getWsUrl(): string {
+    const configured = getConfiguredWsUrl();
+    if (configured) return configured;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${protocol}//${window.location.host}/ws`;
   }
@@ -65,6 +78,13 @@ export class OnlineRoomClient {
   }
 
   private connect(): Promise<WebSocket> {
+    if (isStaticHostingWithoutBackend()) {
+      return Promise.reject(
+        new Error(
+          'Pokoje online wymagają zewnętrznego serwera WebSocket (zmienna VITE_WS_URL). Na GitHub Pages działają tryby: Solo z botami, Podaj urządzenie i Bluetooth.'
+        )
+      );
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return Promise.resolve(this.ws);
     }
