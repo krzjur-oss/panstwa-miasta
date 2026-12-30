@@ -236,17 +236,32 @@ function putEntriesBatch(
   });
 }
 
+const DICT_VERSION_KEY = 'dict_version';
+const CURRENT_DICT_VERSION = 2;
+
 export async function initializeDictionaryDb(): Promise<DictionaryEntry[]> {
   try {
     const db = await openDb();
     const seeded = await readMeta(db, 'seeded_v1');
+    const dictVersion = await readMeta(db, DICT_VERSION_KEY);
     let entries = await readAllWordsFromDb(db);
 
     if (!seeded && entries.length === 0) {
       const builtIn = buildBuiltInEntries();
       await putEntriesBatch(db, builtIn, false);
       await writeMeta(db, 'seeded_v1', true);
+      await writeMeta(db, DICT_VERSION_KEY, CURRENT_DICT_VERSION);
       entries = builtIn;
+    } else if (dictVersion !== CURRENT_DICT_VERSION) {
+      // Preserve all user-added and imported entries while refreshing built-in words
+      const customEntries = entries.filter((e) => e.source !== 'built-in');
+      const customIds = new Set(customEntries.map((e) => e.id));
+      const builtIn = buildBuiltInEntries().filter((e) => !customIds.has(e.id));
+      const merged = [...builtIn, ...customEntries];
+      await putEntriesBatch(db, merged, true);
+      await writeMeta(db, 'seeded_v1', true);
+      await writeMeta(db, DICT_VERSION_KEY, CURRENT_DICT_VERSION);
+      entries = merged;
     }
 
     db.close();

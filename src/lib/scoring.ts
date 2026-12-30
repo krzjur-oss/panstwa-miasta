@@ -103,8 +103,9 @@ export function isWordInDictionary(
     ? INDEXED_DICTIONARY[category.id]
     : undefined;
   if (builtIn) {
-    if (strictDiacritics) return builtIn.exact.has(norm);
-    return builtIn.exact.has(norm) || builtIn.folded.has(folded);
+    if (strictDiacritics ? builtIn.exact.has(norm) : builtIn.exact.has(norm) || builtIn.folded.has(folded)) {
+      return true;
+    }
   }
 
   if (category.sampleWords && category.sampleWords.length > 0) {
