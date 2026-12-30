@@ -14,6 +14,7 @@ import {
   DictionaryImportMode,
   DictionaryImportPreview,
   DictionaryWordSource,
+  MAX_IMPORT_FILE_BYTES,
   parseDictionaryFile,
   serializeDictionary,
   triggerFileDownload,
@@ -182,6 +183,14 @@ export function DictionaryView({
   const handleFileSelected = async (file: File | undefined) => {
     if (!file) return;
     setFeedback(null);
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      setImportPreview(null);
+      setFeedback({
+        tone: 'err',
+        text: 'Plik jest zbyt duży (maksymalny rozmiar to 5 MB).',
+      });
+      return;
+    }
     try {
       const text = await file.text();
       const preview = parseDictionaryFile(

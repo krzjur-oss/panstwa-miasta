@@ -96,13 +96,24 @@ export function makeEntryId(categoryId: string, word: string): string {
   return `${categoryId}::${normWord(word)}`;
 }
 
+export const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
+export const MAX_IMPORT_ENTRIES = 20000;
+const MAX_WORD_LENGTH = 60;
+const SAFE_CAT_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeCategoryId(raw: unknown): raw is string {
+  return typeof raw === 'string' && SAFE_CAT_ID_RE.test(raw) && !RESERVED_KEYS.has(raw);
+}
+
 function buildEntry(
   categoryId: string,
   rawWord: string,
   source: DictionaryWordSource,
   createdAt?: string
 ): DictionaryEntry | null {
-  const word = rawWord.trim().replace(/\s+/g, ' ');
+  if (!isSafeCategoryId(categoryId)) return null;
+  const word = rawWord.trim().replace(/\s+/g, ' ').slice(0, MAX_WORD_LENGTH);
   if (word.length < 2) return null;
   const normalizedWord = normWord(word);
   return {
@@ -134,9 +145,10 @@ function buildBuiltInEntries(): DictionaryEntry[] {
 export function buildDynamicIndex(
   entries: DictionaryEntry[]
 ): DynamicDictionaryIndex {
-  const index: DynamicDictionaryIndex = {};
+  const index: DynamicDictionaryIndex = Object.create(null);
   for (const entry of entries) {
-    if (!index[entry.categoryId]) {
+    if (!isSafeCategoryId(entry.categoryId)) continue;
+    if (!Object.prototype.hasOwnProperty.call(index, entry.categoryId)) {
       index[entry.categoryId] = {
         exact: new Set<string>(),
         folded: new Set<string>(),
@@ -325,8 +337,10 @@ export async function restoreBuiltInWordsDb(): Promise<{
 // --- Eksport JSON / CSV / TXT ---
 
 function csvEscape(val: string): string {
-  const needsQuotes = /[;"\r\n]/.test(val);
-  const safe = val.replace(/"/g, '""');
+  // Neutralize spreadsheet formula prefixes (=, +, -, @, tab, CR)
+  const neutralized = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+  const needsQuotes = /[;"\r\n]/.test(neutralized);
+  const safe = neutralized.replace(/"/g, '""');
   return needsQuotes ? `"${safe}"` : safe;
 }
 
@@ -504,7 +518,7 @@ function resolveCategoryByNameOrId(
   const displayName = searchName || 'Własna';
   const newCat: Category = {
     id:
-      rawId && rawId.startsWith('custom_')
+      rawId && rawId.startsWith('custom_') && isSafeCategoryId(rawId)
         ? rawId
         : slugifyCategoryId(displayName),
     name: displayName.slice(0, 28),
@@ -552,20 +566,27 @@ export function parseDictionaryFile(
       const obj = data as Partial<DictionaryExportPayload> & Record<string, unknown>;
       // Register custom categories from JSON metadata if present
       if (Array.isArray(obj.categories)) {
-        for (const cat of obj.categories) {
-          if (!cat || typeof cat !== 'object' || !cat.name) continue;
+        for (const cat of obj.categories.slice(0, 200)) {
+          if (!cat || typeof cat !== 'object' || typeof cat.name !== 'string') continue;
+          const catName = cat.name.trim();
+          if (!catName) continue;
+          const catId = typeof cat.id === 'string' ? cat.id.trim() : undefined;
           const res = resolveCategoryByNameOrId(
-            cat.id,
-            cat.name,
+            catId,
+            catName,
             knownCategories,
             discoveredNew
           );
-          if (discoveredNew.has(foldWord(cat.name))) {
-            const cRef = discoveredNew.get(foldWord(cat.name))!;
-            if (cat.description) cRef.description = String(cat.description).slice(0, 80);
+          if (discoveredNew.has(foldWord(catName))) {
+            const cRef = discoveredNew.get(foldWord(catName))!;
+            if (typeof cat.description === 'string') {
+              cRef.description = cat.description.slice(0, 80);
+            }
             if (Array.isArray(cat.sampleWords)) {
               cRef.sampleWords = cat.sampleWords
                 .filter((w): w is string => typeof w === 'string')
+                .map((w) => w.trim().slice(0, MAX_WORD_LENGTH))
+                .filter((w) => w.length >= 2)
                 .slice(0, 20);
             }
           }
@@ -575,12 +596,21 @@ export function parseDictionaryFile(
 
       if (Array.isArray(obj.entries)) {
         for (const item of obj.entries) {
+          if (parsed.length >= MAX_IMPORT_ENTRIES) {
+            warnings.push(`Osiągnięto limit ${MAX_IMPORT_ENTRIES} haseł w jednym imporcie.`);
+            break;
+          }
           if (!item || typeof item !== 'object') continue;
-          const word = typeof item.word === 'string' ? item.word.trim() : '';
+          const word =
+            typeof item.word === 'string'
+              ? item.word.trim().slice(0, MAX_WORD_LENGTH)
+              : '';
           if (word.length < 2) continue;
+          const catId = typeof item.categoryId === 'string' ? item.categoryId : undefined;
+          const catName = typeof item.categoryName === 'string' ? item.categoryName : undefined;
           const resolved = resolveCategoryByNameOrId(
-            item.categoryId,
-            item.categoryName,
+            catId,
+            catName,
             knownCategories,
             discoveredNew
           );
@@ -598,26 +628,31 @@ export function parseDictionaryFile(
         }
       } else {
         // Support simple map shape: { "panstwo": ["Polska", ...] }
-        Object.entries(obj).forEach(([catKey, val]) => {
-          if (!Array.isArray(val)) return;
+        for (const [catKey, val] of Object.entries(obj)) {
+          if (RESERVED_KEYS.has(catKey) || !Array.isArray(val)) continue;
+          if (parsed.length >= MAX_IMPORT_ENTRIES) {
+            warnings.push(`Osiągnięto limit ${MAX_IMPORT_ENTRIES} haseł w jednym imporcie.`);
+            break;
+          }
           const resolved = resolveCategoryByNameOrId(
             catKey,
             catKey,
             knownCategories,
             discoveredNew
           );
-          val.forEach((rawWord) => {
+          for (const rawWord of val) {
+            if (parsed.length >= MAX_IMPORT_ENTRIES) break;
             if (typeof rawWord === 'string' && rawWord.trim().length >= 2) {
               parsed.push({
                 categoryId: resolved.categoryId,
                 categoryName: resolved.categoryName,
-                word: rawWord.trim(),
+                word: rawWord.trim().slice(0, MAX_WORD_LENGTH),
                 source: 'imported',
                 createdAt: now,
               });
             }
-          });
-        });
+          }
+        }
       }
     } else {
       throw new Error('Nieprawidłowa struktura pliku JSON.');
@@ -634,13 +669,17 @@ export function parseDictionaryFile(
     const startIdx = hasHeader ? 1 : 0;
 
     for (let i = startIdx; i < lines.length; i += 1) {
+      if (parsed.length >= MAX_IMPORT_ENTRIES) {
+        warnings.push(`Osiągnięto limit ${MAX_IMPORT_ENTRIES} haseł w jednym imporcie.`);
+        break;
+      }
       const cols = splitCsvLine(lines[i], delimiter);
       if (cols.length < 2) {
         warnings.push(`Pominięto wiersz ${i + 1}: brak separatora.`);
         continue;
       }
       const catRaw = cols[0];
-      const wordRaw = cols[1];
+      const wordRaw = cols[1].slice(0, MAX_WORD_LENGTH);
       const srcRaw = cols[2];
       if (!catRaw || wordRaw.length < 2) continue;
 
@@ -797,6 +836,10 @@ export async function applyDictionaryImport(
   const finalEntries = Array.from(mergedMap.values()).sort((a, b) =>
     a.word.localeCompare(b.word, 'pl-PL')
   );
+
+  if (mode === 'merge' && addedCount === 0) {
+    return { entries: existingEntries, addedCount: 0, skippedCount };
+  }
 
   try {
     const db = await openDb();

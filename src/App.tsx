@@ -71,17 +71,26 @@ import {
   RoundSummary,
 } from './types/game.ts';
 
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,48}$/;
+
+function createSessionPlayerId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `p_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  }
+  return `p_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function getOrCreateSessionPlayerId(): string {
   if (typeof window === 'undefined') return 'local_player';
   try {
     const key = 'pm_session_player_id';
     const existing = window.sessionStorage.getItem(key);
-    if (existing) return existing;
-    const generated = `p_${Math.random().toString(36).slice(2, 10)}`;
+    if (existing && SAFE_SESSION_ID_RE.test(existing)) return existing;
+    const generated = createSessionPlayerId();
     window.sessionStorage.setItem(key, generated);
     return generated;
   } catch {
-    return `p_${Math.random().toString(36).slice(2, 10)}`;
+    return createSessionPlayerId();
   }
 }
 
@@ -554,10 +563,13 @@ export default function App() {
     setManualOverrides((prev) => ({ ...prev, [overrideKey]: decision }));
 
     if (decision === 'accepted' && autoSaveWords) {
-      const [playerId, categoryId] = overrideKey.split('::');
-      const word = (answersByPlayer[playerId]?.[categoryId] ?? '').trim();
-      if (word.length >= 2) {
-        void handleAddWordToDictionary(categoryId, word);
+      const parts = overrideKey.split('::');
+      if (parts.length === 2 && parts[0] && parts[1]) {
+        const [playerId, categoryId] = parts;
+        const word = (answersByPlayer[playerId]?.[categoryId] ?? '').trim();
+        if (word.length >= 2) {
+          void handleAddWordToDictionary(categoryId, word);
+        }
       }
     }
 
@@ -1008,13 +1020,16 @@ export default function App() {
                         if (decision === 'accepted') soundEngine.playAccept();
                         else soundEngine.playReject();
                         if (decision === 'accepted' && autoSaveWords) {
-                          const [playerId, categoryId] = key.split('::');
-                          const word = (
-                            onlineRoom.answersByPlayer[playerId]?.[categoryId] ??
-                            ''
-                          ).trim();
-                          if (word.length >= 2) {
-                            void handleAddWordToDictionary(categoryId, word);
+                          const parts = key.split('::');
+                          if (parts.length === 2 && parts[0] && parts[1]) {
+                            const [playerId, categoryId] = parts;
+                            const word = (
+                              onlineRoom.answersByPlayer[playerId]?.[categoryId] ??
+                              ''
+                            ).trim();
+                            if (word.length >= 2) {
+                              void handleAddWordToDictionary(categoryId, word);
+                            }
                           }
                         }
                         ensureOnlineClient().resolveDispute(key, decision);

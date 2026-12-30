@@ -7,8 +7,92 @@ export const PM_CHARACTERISTIC_UUID = '0000ff11-0000-1000-8000-00805f9b34fb';
 // Bezpieczny rozmiar pojedynczego ładunku GATT (uwzględnia narzut nagłówka ATT/BLE).
 const BLE_MAX_CHUNK_BYTES = 180;
 const BLE_MAX_PACKET_BYTES = 4096;
+const MAX_CONCURRENT_CHUNK_BUFFERS = 8;
 const CHUNK_PREFIX = 'PM#';
 const CHUNK_REASSEMBLY_TIMEOUT_MS = 10000;
+const VALID_PACKET_TYPES = new Set([
+  'START_ROUND',
+  'SUBMIT_ANSWERS',
+  'DISPUTE_DECISION',
+  'GAME_END',
+]);
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const SAFE_KEY_RE = /^[a-zA-Z0-9_-]{1,48}$/;
+
+function sanitizeIncomingPacket(raw: unknown): BluetoothSyncPacket | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.type !== 'string' || !VALID_PACKET_TYPES.has(obj.type)) {
+    return null;
+  }
+  if (typeof obj.timestamp !== 'number' || !Number.isFinite(obj.timestamp)) {
+    return null;
+  }
+
+  const out: BluetoothSyncPacket = {
+    type: obj.type as BluetoothSyncPacket['type'],
+    timestamp: obj.timestamp,
+  };
+
+  if (typeof obj.roundNumber === 'number' && Number.isFinite(obj.roundNumber)) {
+    out.roundNumber = Math.max(1, Math.min(20, Math.floor(obj.roundNumber)));
+  }
+  if (typeof obj.letter === 'string' && obj.letter.trim().length === 1) {
+    out.letter = obj.letter.trim().toLocaleUpperCase('pl-PL');
+  }
+  if (obj.letterGroup === 'samogloska' || obj.letterGroup === 'spolgloska') {
+    out.letterGroup = obj.letterGroup;
+  }
+  if (typeof obj.timeLimitSeconds === 'number' && Number.isFinite(obj.timeLimitSeconds)) {
+    out.timeLimitSeconds = Math.max(20, Math.min(240, Math.floor(obj.timeLimitSeconds)));
+  }
+  if (typeof obj.senderName === 'string') {
+    out.senderName = obj.senderName.trim().slice(0, 24);
+  }
+  if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
+    const cleanAnswers: Record<string, string> = Object.create(null);
+    let count = 0;
+    for (const [k, v] of Object.entries(obj.answers as Record<string, unknown>)) {
+      if (count >= 20) break;
+      if (!SAFE_KEY_RE.test(k) || RESERVED_KEYS.has(k) || typeof v !== 'string') continue;
+      cleanAnswers[k] = v.trim().slice(0, 60);
+      count += 1;
+    }
+    out.answers = cleanAnswers;
+  }
+  if (obj.overrideKey !== undefined) {
+    if (typeof obj.overrideKey !== 'string') return null;
+    const parts = obj.overrideKey.split('::');
+    if (
+      parts.length !== 2 ||
+      !SAFE_KEY_RE.test(parts[0]) ||
+      !SAFE_KEY_RE.test(parts[1]) ||
+      RESERVED_KEYS.has(parts[0]) ||
+      RESERVED_KEYS.has(parts[1])
+    ) {
+      return null;
+    }
+    out.overrideKey = obj.overrideKey;
+  }
+  if (obj.decision !== undefined) {
+    if (obj.decision !== 'accepted' && obj.decision !== 'rejected') {
+      return null;
+    }
+    out.decision = obj.decision;
+  }
+
+  // Require type-specific payload fields
+  if (out.type === 'START_ROUND' && (!out.letter || !out.letterGroup)) {
+    return null;
+  }
+  if (out.type === 'SUBMIT_ANSWERS' && !out.answers) {
+    return null;
+  }
+  if (out.type === 'DISPUTE_DECISION' && (!out.overrideKey || !out.decision)) {
+    return null;
+  }
+  return out;
+}
 
 export interface BluetoothSupportStatus {
   supported: boolean;
@@ -123,6 +207,14 @@ export class BluetoothGameBridge {
             const payload = slice.slice(secondHash + 1);
             let entry = this.chunkBuffers.get(msgId);
             if (!entry) {
+              if (this.chunkBuffers.size >= MAX_CONCURRENT_CHUNK_BUFFERS) {
+                const oldestKey = this.chunkBuffers.keys().next().value;
+                if (oldestKey !== undefined) {
+                  const oldest = this.chunkBuffers.get(oldestKey);
+                  if (oldest) clearTimeout(oldest.timer);
+                  this.chunkBuffers.delete(oldestKey);
+                }
+              }
               const timer = setTimeout(() => {
                 this.chunkBuffers.delete(msgId);
               }, CHUNK_REASSEMBLY_TIMEOUT_MS);
@@ -158,9 +250,13 @@ export class BluetoothGameBridge {
 
   private emitJsonBytes(bytes: Uint8Array) {
     try {
+      if (bytes.byteLength > BLE_MAX_PACKET_BYTES) return;
       const decoded = new TextDecoder().decode(bytes);
-      const packet = JSON.parse(decoded) as BluetoothSyncPacket;
-      this.onPacket?.(packet);
+      const parsed = JSON.parse(decoded) as unknown;
+      const packet = sanitizeIncomingPacket(parsed);
+      if (packet) {
+        this.onPacket?.(packet);
+      }
     } catch {
       // Ignore malformed packets
     }

@@ -155,7 +155,12 @@ export function RankingView({ entries, onClear }: RankingViewProps) {
                     {entry.score} pkt
                   </td>
                   <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-[#58606D]">
-                    {new Date(entry.createdAt).toLocaleDateString('pl-PL')}
+                    {(() => {
+                      const d = new Date(entry.createdAt);
+                      return Number.isNaN(d.getTime())
+                        ? '—'
+                        : d.toLocaleDateString('pl-PL');
+                    })()}
                   </td>
                 </tr>
               ))}

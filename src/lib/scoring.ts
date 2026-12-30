@@ -56,7 +56,7 @@ export function matchesStartingLetter(
 const INDEXED_DICTIONARY: Record<
   string,
   { exact: Set<string>; folded: Set<string>; list: string[] }
-> = {};
+> = Object.create(null);
 
 Object.entries(POLISH_DICTIONARY).forEach(([catId, words]) => {
   INDEXED_DICTIONARY[catId] = {
@@ -85,7 +85,7 @@ export function isWordInDictionary(
   const folded = foldDiacritics(norm);
 
   // Check IndexedDB dictionary first when provided, then fall back to built-in dictionary and sample words
-  if (externalIndex) {
+  if (externalIndex && Object.prototype.hasOwnProperty.call(externalIndex, category.id)) {
     const extBucket = externalIndex[category.id];
     if (extBucket) {
       if (strictDiacritics) {
@@ -96,7 +96,12 @@ export function isWordInDictionary(
     }
   }
 
-  const builtIn = INDEXED_DICTIONARY[category.id];
+  const builtIn = Object.prototype.hasOwnProperty.call(
+    INDEXED_DICTIONARY,
+    category.id
+  )
+    ? INDEXED_DICTIONARY[category.id]
+    : undefined;
   if (builtIn) {
     if (strictDiacritics) return builtIn.exact.has(norm);
     return builtIn.exact.has(norm) || builtIn.folded.has(folded);
@@ -251,7 +256,7 @@ export function evaluateRound(params: {
       (e) => e.status === 'auto-valid' || e.status === 'manual-accepted'
     );
 
-    const frequencyByWord: Record<string, number> = {};
+    const frequencyByWord: Record<string, number> = Object.create(null);
     validEntries.forEach((entry) => {
       const key = strictPolishDiacritics
         ? entry.normalizedWord
@@ -346,8 +351,14 @@ export function generateBotAnswers(params: {
     difficulty === 'latwy' ? 0.58 : difficulty === 'sredni' ? 0.78 : 0.94;
 
   categories.forEach((cat) => {
-    const extList = externalDictionary?.[cat.id]?.list;
-    const dict = INDEXED_DICTIONARY[cat.id];
+    const extList =
+      externalDictionary &&
+      Object.prototype.hasOwnProperty.call(externalDictionary, cat.id)
+        ? externalDictionary[cat.id]?.list
+        : undefined;
+    const dict = Object.prototype.hasOwnProperty.call(INDEXED_DICTIONARY, cat.id)
+      ? INDEXED_DICTIONARY[cat.id]
+      : undefined;
     const sourceWords =
       extList && extList.length > 0
         ? extList

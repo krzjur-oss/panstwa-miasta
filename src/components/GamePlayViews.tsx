@@ -32,6 +32,11 @@ export function DrawingView({
   );
   const [stamped, setStamped] = useState(false);
 
+  const onFinishRevealRef = useRef(onFinishReveal);
+  useEffect(() => {
+    onFinishRevealRef.current = onFinishReveal;
+  }, [onFinishReveal]);
+
   useEffect(() => {
     const pool = enabledLetters.length > 0 ? enabledLetters : [finalLetter];
     let ticks = 0;
@@ -51,14 +56,14 @@ export function DrawingView({
     }, 95);
 
     const endTimeout = setTimeout(() => {
-      onFinishReveal?.();
+      onFinishRevealRef.current?.();
     }, 2200);
 
     return () => {
       clearInterval(interval);
       clearTimeout(endTimeout);
     };
-  }, [finalLetter, enabledLetters, onFinishReveal]);
+  }, [finalLetter, enabledLetters]);
 
   return (
     <div className="flex min-h-[420px] flex-col items-center justify-center py-12 text-center animate-sheet-enter">

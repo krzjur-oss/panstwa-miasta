@@ -24,8 +24,22 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 const MAX_ROOMS = 500;
+const MAX_WS_PAYLOAD_BYTES = 32 * 1024;
+const MAX_CONNECTIONS_PER_IP = 30;
 const WS_RATE_WINDOW_MS = 5000;
 const WS_RATE_MAX_MESSAGES = 40;
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,48}$/;
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeId(raw: unknown, maxLen = 48): raw is string {
+  return (
+    typeof raw === 'string' &&
+    raw.length > 0 &&
+    raw.length <= maxLen &&
+    SAFE_ID_RE.test(raw) &&
+    !RESERVED_KEYS.has(raw)
+  );
+}
 
 interface RoomInternal {
   snapshot: OnlineRoomSnapshot;
@@ -45,6 +59,7 @@ interface ClientMeta {
 
 const rooms = new Map<string, RoomInternal>();
 const clientMeta = new WeakMap<WebSocket, ClientMeta>();
+const activeConnectionsByIp = new Map<string, number>();
 
 function generateReconnectToken(): string {
   return crypto.randomBytes(24).toString('hex');
@@ -64,11 +79,11 @@ function generateRoomCode(): string {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     let code = '';
     for (let i = 0; i < 5; i += 1) {
-      code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+      code += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
     }
     if (!rooms.has(code)) return code;
   }
-  return `PM${Date.now().toString().slice(-3)}`;
+  return `PM${crypto.randomInt(100, 1000)}`;
 }
 
 function sanitizeName(raw: unknown): string {
@@ -87,16 +102,20 @@ function sanitizeCategories(raw: unknown): Category[] {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Partial<Category>;
     const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 28) : '';
-    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 40) : '';
-    if (!name || !id || seen.has(id)) continue;
-    seen.add(id);
+    const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+    if (!name || !isSafeId(rawId, 40) || seen.has(rawId)) continue;
+    seen.add(rawId);
     result.push({
-      id,
+      id: rawId,
       name,
       isStandard: Boolean(obj.isStandard),
       description: typeof obj.description === 'string' ? obj.description.slice(0, 80) : undefined,
       sampleWords: Array.isArray(obj.sampleWords)
-        ? obj.sampleWords.filter((w): w is string => typeof w === 'string').slice(0, 20)
+        ? obj.sampleWords
+            .filter((w): w is string => typeof w === 'string')
+            .map((w) => w.trim().slice(0, 60))
+            .filter((w) => w.length >= 2)
+            .slice(0, 20)
         : undefined,
     });
   }
@@ -249,7 +268,7 @@ function startNextRound(room: RoomInternal) {
 }
 
 // Cleanup stale rooms every 15 minutes
-setInterval(() => {
+const cleanupInterval = setInterval(() => {
   const cutoff = Date.now() - 2 * 60 * 60 * 1000;
   rooms.forEach((room, code) => {
     if (room.lastActivity < cutoff) {
@@ -258,9 +277,16 @@ setInterval(() => {
     }
   });
 }, 15 * 60 * 1000);
+cleanupInterval.unref?.();
 
 async function bootstrap() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -283,7 +309,10 @@ async function bootstrap() {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+  });
 
   server.on('upgrade', (req, socket, head) => {
     let pathname = '/';
@@ -295,6 +324,35 @@ async function bootstrap() {
     }
 
     if (pathname === '/ws') {
+      // Verify browser Origin matches Host / X-Forwarded-Host when Origin is present
+      const origin = req.headers.origin;
+      if (typeof origin === 'string' && origin.length > 0) {
+        try {
+          const originHost = new URL(origin).host.toLowerCase();
+          const forwardedHost = Array.isArray(req.headers['x-forwarded-host'])
+            ? req.headers['x-forwarded-host'][0]
+            : req.headers['x-forwarded-host'];
+          const expectedHost = (forwardedHost || req.headers.host || '').split(',')[0].trim().toLowerCase();
+          if (!expectedHost || originHost !== expectedHost) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+        } catch {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+
+      const clientIp = req.socket.remoteAddress || 'unknown';
+      const currentCount = activeConnectionsByIp.get(clientIp) ?? 0;
+      if (currentCount >= MAX_CONNECTIONS_PER_IP) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
       });
@@ -334,7 +392,23 @@ async function bootstrap() {
     app.use(vite.middlewares);
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    const clientIp = req.socket.remoteAddress || 'unknown';
+    activeConnectionsByIp.set(
+      clientIp,
+      (activeConnectionsByIp.get(clientIp) ?? 0) + 1
+    );
+    let ipReleased = false;
+    const releaseIp = () => {
+      if (ipReleased) return;
+      ipReleased = true;
+      const next = (activeConnectionsByIp.get(clientIp) ?? 1) - 1;
+      if (next <= 0) activeConnectionsByIp.delete(clientIp);
+      else activeConnectionsByIp.set(clientIp, next);
+    };
+    ws.once('close', releaseIp);
+    ws.on('error', releaseIp);
+
     clientMeta.set(ws, {
       roomCode: null,
       playerId: null,
@@ -379,10 +453,9 @@ async function bootstrap() {
           return;
         }
 
-        const playerId =
-          typeof msg.playerId === 'string' && msg.playerId.trim()
-            ? msg.playerId.trim().slice(0, 48)
-            : `p_${Date.now()}`;
+        const playerId = isSafeId(msg.playerId, 48)
+          ? msg.playerId
+          : `p_${crypto.randomBytes(6).toString('hex')}`;
         const playerName = sanitizeName(msg.playerName);
         const code = generateRoomCode();
         const reconnectToken = generateReconnectToken();
@@ -455,10 +528,9 @@ async function bootstrap() {
           return;
         }
 
-        const playerId =
-          typeof msg.playerId === 'string' && msg.playerId.trim()
-            ? msg.playerId.trim().slice(0, 48)
-            : `p_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const playerId = isSafeId(msg.playerId, 48)
+          ? msg.playerId
+          : `p_${crypto.randomBytes(6).toString('hex')}`;
         const playerName = sanitizeName(msg.playerName);
 
         let issuedToken: string;
@@ -704,6 +776,21 @@ async function bootstrap() {
           });
         }
       }
+
+      // If all remaining connected players already submitted during PLAYING, finalize round right away
+      if (room.snapshot.phase === 'PLAYING') {
+        const connectedIds = room.snapshot.players
+          .filter((p) => p.connected !== false)
+          .map((p) => p.id);
+        if (
+          connectedIds.length > 0 &&
+          connectedIds.every((id) => room.snapshot.submittedPlayerIds.includes(id))
+        ) {
+          finalizeCurrentRound(room);
+          return;
+        }
+      }
+
       broadcastRoom(room);
     });
   });

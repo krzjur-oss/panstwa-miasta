@@ -56,8 +56,9 @@ export function CategoriesView({
 
     const sampleWords = samplesText
       .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length >= 2);
+      .map((s) => s.trim().slice(0, 60))
+      .filter((s) => s.length >= 2)
+      .slice(0, 20);
 
     if (editingId) {
       onUpdateCustom({

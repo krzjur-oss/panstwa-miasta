@@ -30,6 +30,9 @@ const VALID_DRAW_ORDERS: ReadonlySet<string> = new Set<DrawOrderMode>([
   'consonants-only',
 ]);
 
+const SAFE_CAT_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -55,7 +58,8 @@ function isValidLeaderboardEntry(value: unknown): value is LeaderboardEntry {
     isFiniteNumber(value.validWords) &&
     isFiniteNumber(value.totalCategories) &&
     typeof value.won === 'boolean' &&
-    typeof value.createdAt === 'string'
+    typeof value.createdAt === 'string' &&
+    !Number.isNaN(Date.parse(value.createdAt))
   );
 }
 
@@ -63,7 +67,8 @@ function isValidCategory(value: unknown): value is Category {
   if (!isRecord(value)) return false;
   if (
     typeof value.id !== 'string' ||
-    value.id.trim().length === 0 ||
+    !SAFE_CAT_ID_RE.test(value.id) ||
+    RESERVED_KEYS.has(value.id) ||
     typeof value.name !== 'string' ||
     value.name.trim().length === 0 ||
     typeof value.isStandard !== 'boolean'
