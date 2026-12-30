@@ -84,7 +84,7 @@ export function isWordInDictionary(
   if (!norm || norm.length < 2) return false;
   const folded = foldDiacritics(norm);
 
-  // If IndexedDB index is provided, treat it as the authoritative dictionary source
+  // Check IndexedDB dictionary first when provided, then fall back to built-in dictionary and sample words
   if (externalIndex) {
     const extBucket = externalIndex[category.id];
     if (extBucket) {
@@ -94,15 +94,6 @@ export function isWordInDictionary(
         return true;
       }
     }
-    // Check category sampleWords as additional helper hints
-    if (category.sampleWords && category.sampleWords.length > 0) {
-      return category.sampleWords.some((sample) =>
-        strictDiacritics
-          ? normalizeWord(sample) === norm
-          : foldDiacritics(sample) === folded
-      );
-    }
-    return false;
   }
 
   const builtIn = INDEXED_DICTIONARY[category.id];
@@ -295,10 +286,16 @@ export function evaluateRound(params: {
 
       if (isDuplicate) {
         points = 5;
-        reason = 'Powtórzone';
+        reason =
+          entry.status === 'manual-accepted'
+            ? 'Zatwierdzone (powtórzone)'
+            : 'Powtórzone';
       } else if (isSoleValid && players.length > 1) {
         points = 15;
-        reason = 'Jako jedyny';
+        reason =
+          entry.status === 'manual-accepted'
+            ? 'Zatwierdzone (jako jedyny)'
+            : 'Jako jedyny';
       } else if (entry.status === 'manual-accepted') {
         points = 10;
         reason = 'Zatwierdzone';

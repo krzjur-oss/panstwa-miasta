@@ -997,6 +997,7 @@ export default function App() {
                       canResolveDisputes={true}
                       canAdvance={isHostOnline}
                       disputeVotes={onlineRoom.disputeVotes}
+                      scoresIncludeCurrentRound={true}
                       autoSaveWords={autoSaveWords}
                       savedNotice={savedDictNotice}
                       onToggleAutoSave={handleToggleAutoSave}

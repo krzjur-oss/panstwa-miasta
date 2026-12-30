@@ -17,6 +17,7 @@ interface RoundReviewViewProps {
   onSaveWordToDictionary: (categoryId: string, word: string) => void;
   onResolve: (overrideKey: string, decision: 'accepted' | 'rejected') => void;
   onNext: () => void;
+  scoresIncludeCurrentRound?: boolean;
 }
 
 export function RoundReviewView({
@@ -33,6 +34,7 @@ export function RoundReviewView({
   onSaveWordToDictionary,
   onResolve,
   onNext,
+  scoresIncludeCurrentRound = false,
 }: RoundReviewViewProps) {
   const sortedPlayers = [...players].sort((a, b) => {
     const aRound = summary.roundPointsByPlayer[a.id] ?? 0;
@@ -111,7 +113,7 @@ export function RoundReviewView({
                   +{rPts} pkt
                 </span>
                 <span className="font-mono text-xs text-[#58606D] tabular-nums">
-                  razem {p.score + rPts}
+                  razem {scoresIncludeCurrentRound ? p.score : p.score + rPts}
                 </span>
               </div>
             </div>

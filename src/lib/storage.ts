@@ -1,4 +1,10 @@
-import { Category, LeaderboardEntry, LetterPoolConfig } from '../types/game.ts';
+import {
+  Category,
+  DrawOrderMode,
+  GameMode,
+  LeaderboardEntry,
+  LetterPoolConfig,
+} from '../types/game.ts';
 import { CLASSIC_POLISH_LETTERS } from './letterPool.ts';
 
 const KEYS = {
@@ -10,14 +16,118 @@ const KEYS = {
   autoSaveWords: 'pm_retro_auto_save_words_v1',
 };
 
-function safeRead<T>(key: string, fallback: T): T {
-  if (typeof window === 'undefined') return fallback;
+const VALID_GAME_MODES: ReadonlySet<string> = new Set<GameMode>([
+  'solo',
+  'pass-and-play',
+  'online',
+  'bluetooth',
+]);
+
+const VALID_DRAW_ORDERS: ReadonlySet<string> = new Set<DrawOrderMode>([
+  'mixed',
+  'alternating',
+  'vowels-only',
+  'consonants-only',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isValidLeaderboardEntry(value: unknown): value is LeaderboardEntry {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.playerName === 'string' &&
+    value.playerName.trim().length > 0 &&
+    typeof value.mode === 'string' &&
+    VALID_GAME_MODES.has(value.mode) &&
+    isFiniteNumber(value.score) &&
+    isFiniteNumber(value.rounds) &&
+    value.rounds >= 0 &&
+    isFiniteNumber(value.avgPerRound) &&
+    isFiniteNumber(value.uniqueWords) &&
+    isFiniteNumber(value.validWords) &&
+    isFiniteNumber(value.totalCategories) &&
+    typeof value.won === 'boolean' &&
+    typeof value.createdAt === 'string'
+  );
+}
+
+function isValidCategory(value: unknown): value is Category {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.id !== 'string' ||
+    value.id.trim().length === 0 ||
+    typeof value.name !== 'string' ||
+    value.name.trim().length === 0 ||
+    typeof value.isStandard !== 'boolean'
+  ) {
+    return false;
+  }
+  if (
+    value.isDefaultActive !== undefined &&
+    typeof value.isDefaultActive !== 'boolean'
+  ) {
+    return false;
+  }
+  if (value.description !== undefined && typeof value.description !== 'string') {
+    return false;
+  }
+  if (
+    value.sampleWords !== undefined &&
+    (!Array.isArray(value.sampleWords) ||
+      !value.sampleWords.every((w) => typeof w === 'string'))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function getDefaultLetterConfig(): LetterPoolConfig {
+  return {
+    enabledLetters: [...CLASSIC_POLISH_LETTERS],
+    drawOrder: 'mixed',
+    strictPolishDiacritics: false,
+  };
+}
+
+function isValidLetterPoolConfig(value: unknown): value is LetterPoolConfig {
+  if (!isRecord(value)) return false;
+  if (
+    !Array.isArray(value.enabledLetters) ||
+    value.enabledLetters.length === 0 ||
+    !value.enabledLetters.every(
+      (ch) => typeof ch === 'string' && ch.trim().length === 1
+    )
+  ) {
+    return false;
+  }
+  if (
+    typeof value.drawOrder !== 'string' ||
+    !VALID_DRAW_ORDERS.has(value.drawOrder)
+  ) {
+    return false;
+  }
+  if (typeof value.strictPolishDiacritics !== 'boolean') {
+    return false;
+  }
+  return true;
+}
+
+function safeRead(key: string): unknown {
+  if (typeof window === 'undefined') return undefined;
   try {
     const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
+    if (!raw) return undefined;
+    return JSON.parse(raw) as unknown;
   } catch {
-    return fallback;
+    return undefined;
   }
 }
 
@@ -31,8 +141,11 @@ function safeWrite<T>(key: string, value: T) {
 }
 
 export function loadLeaderboard(): LeaderboardEntry[] {
-  const entries = safeRead<LeaderboardEntry[]>(KEYS.leaderboard, []);
-  return [...entries].sort((a, b) => b.score - a.score || b.avgPerRound - a.avgPerRound);
+  const parsed = safeRead(KEYS.leaderboard);
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .filter(isValidLeaderboardEntry)
+    .sort((a, b) => b.score - a.score || b.avgPerRound - a.avgPerRound);
 }
 
 export function saveLeaderboardEntry(entry: LeaderboardEntry): LeaderboardEntry[] {
@@ -50,7 +163,9 @@ export function clearLeaderboard(): LeaderboardEntry[] {
 }
 
 export function loadCustomCategories(): Category[] {
-  return safeRead<Category[]>(KEYS.customCategories, []);
+  const parsed = safeRead(KEYS.customCategories);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(isValidCategory);
 }
 
 export function saveCustomCategories(categories: Category[]) {
@@ -58,7 +173,8 @@ export function saveCustomCategories(categories: Category[]) {
 }
 
 export function loadPlayerName(): string {
-  return safeRead<string>(KEYS.playerName, 'Gracz');
+  const parsed = safeRead(KEYS.playerName);
+  return typeof parsed === 'string' && parsed.trim() ? parsed : 'Gracz';
 }
 
 export function savePlayerName(name: string) {
@@ -66,7 +182,8 @@ export function savePlayerName(name: string) {
 }
 
 export function loadMuted(): boolean {
-  return safeRead<boolean>(KEYS.muted, false);
+  const parsed = safeRead(KEYS.muted);
+  return typeof parsed === 'boolean' ? parsed : false;
 }
 
 export function saveMuted(muted: boolean) {
@@ -74,11 +191,21 @@ export function saveMuted(muted: boolean) {
 }
 
 export function loadLetterConfig(): LetterPoolConfig {
-  return safeRead<LetterPoolConfig>(KEYS.letterConfig, {
-    enabledLetters: [...CLASSIC_POLISH_LETTERS],
-    drawOrder: 'mixed',
-    strictPolishDiacritics: false,
-  });
+  const parsed = safeRead(KEYS.letterConfig);
+  if (!isValidLetterPoolConfig(parsed)) {
+    return getDefaultLetterConfig();
+  }
+  const normalizedLetters = Array.from(
+    new Set(parsed.enabledLetters.map((ch) => ch.trim().toLocaleUpperCase('pl-PL')))
+  ).filter((ch) => ch.length === 1);
+  if (normalizedLetters.length === 0) {
+    return getDefaultLetterConfig();
+  }
+  return {
+    enabledLetters: normalizedLetters,
+    drawOrder: parsed.drawOrder,
+    strictPolishDiacritics: parsed.strictPolishDiacritics,
+  };
 }
 
 export function saveLetterConfig(config: LetterPoolConfig) {
@@ -86,7 +213,8 @@ export function saveLetterConfig(config: LetterPoolConfig) {
 }
 
 export function loadAutoSaveWords(): boolean {
-  return safeRead<boolean>(KEYS.autoSaveWords, false);
+  const parsed = safeRead(KEYS.autoSaveWords);
+  return typeof parsed === 'boolean' ? parsed : false;
 }
 
 export function saveAutoSaveWords(enabled: boolean) {

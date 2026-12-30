@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
 import http from 'http';
@@ -22,9 +23,14 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+const MAX_ROOMS = 500;
+const WS_RATE_WINDOW_MS = 5000;
+const WS_RATE_MAX_MESSAGES = 40;
+
 interface RoomInternal {
   snapshot: OnlineRoomSnapshot;
   clients: Map<string, WebSocket>;
+  reconnectTokens: Map<string, string>;
   roundTimer: ReturnType<typeof setTimeout> | null;
   drawTimer: ReturnType<typeof setTimeout> | null;
   lastActivity: number;
@@ -33,10 +39,24 @@ interface RoomInternal {
 interface ClientMeta {
   roomCode: string | null;
   playerId: string | null;
+  msgCount: number;
+  windowStart: number;
 }
 
 const rooms = new Map<string, RoomInternal>();
 const clientMeta = new WeakMap<WebSocket, ClientMeta>();
+
+function generateReconnectToken(): string {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function tokensMatch(expected: string | undefined, received: unknown): boolean {
+  if (!expected || typeof received !== 'string' || !received) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(received, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -146,6 +166,7 @@ function finalizeCurrentRound(room: RoomInternal) {
   clearTimers(room);
   room.snapshot.phase = 'ROUND_REVIEW';
   room.snapshot.roundEndsAt = null;
+  recomputeAndCommitRound(room);
   broadcastRoom(room);
 }
 
@@ -261,8 +282,38 @@ async function bootstrap() {
     });
   });
 
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (pathname === '/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+      return;
+    }
+
+    if (!isProduction && pathname === '/__vite_ws') {
+      // Handled by Vite's internal WebSocket server attached below
+      return;
+    }
+
+    socket.destroy();
+  });
+
   if (isProduction) {
-    const distPath = path.resolve(__dirname, 'dist');
+    const distPath =
+      path.basename(__dirname) === 'dist'
+        ? __dirname
+        : path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
@@ -270,19 +321,45 @@ async function bootstrap() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: {
+          server,
+          path: '/__vite_ws',
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
-
   wss.on('connection', (ws) => {
-    clientMeta.set(ws, { roomCode: null, playerId: null });
+    clientMeta.set(ws, {
+      roomCode: null,
+      playerId: null,
+      msgCount: 0,
+      windowStart: Date.now(),
+    });
 
     ws.on('message', (data) => {
+      const metaState = clientMeta.get(ws);
+      if (metaState) {
+        const now = Date.now();
+        if (now - metaState.windowStart > WS_RATE_WINDOW_MS) {
+          metaState.windowStart = now;
+          metaState.msgCount = 0;
+        }
+        metaState.msgCount += 1;
+        if (metaState.msgCount > WS_RATE_MAX_MESSAGES) {
+          sendJson(ws, {
+            type: 'room:error',
+            message: 'Zbyt wiele żądań. Odczekaj chwilę i spróbuj ponownie.',
+          });
+          return;
+        }
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(data));
@@ -294,12 +371,21 @@ async function bootstrap() {
       const eventType = typeof msg.type === 'string' ? msg.type : '';
 
       if (eventType === 'room:create') {
+        if (rooms.size >= MAX_ROOMS) {
+          sendJson(ws, {
+            type: 'room:error',
+            message: 'Osiągnięto maksymalną liczbę aktywnych pokojów. Spróbuj później.',
+          });
+          return;
+        }
+
         const playerId =
           typeof msg.playerId === 'string' && msg.playerId.trim()
             ? msg.playerId.trim().slice(0, 48)
             : `p_${Date.now()}`;
         const playerName = sanitizeName(msg.playerName);
         const code = generateRoomCode();
+        const reconnectToken = generateReconnectToken();
         const rounds = Math.min(10, Math.max(1, Number(msg.rounds) || 5));
         const timeLimitSeconds = Math.min(
           240,
@@ -338,14 +424,21 @@ async function bootstrap() {
             disputeVotes: {},
           },
           clients: new Map([[playerId, ws]]),
+          reconnectTokens: new Map([[playerId, reconnectToken]]),
           roundTimer: null,
           drawTimer: null,
           lastActivity: Date.now(),
         };
 
         rooms.set(code, room);
-        clientMeta.set(ws, { roomCode: code, playerId });
-        sendJson(ws, { type: 'room:joined', code, playerId });
+        const currentMeta = clientMeta.get(ws);
+        clientMeta.set(ws, {
+          roomCode: code,
+          playerId,
+          msgCount: currentMeta?.msgCount ?? 1,
+          windowStart: currentMeta?.windowStart ?? Date.now(),
+        });
+        sendJson(ws, { type: 'room:joined', code, playerId, reconnectToken });
         broadcastRoom(room);
         return;
       }
@@ -368,8 +461,18 @@ async function bootstrap() {
             : `p_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
         const playerName = sanitizeName(msg.playerName);
 
+        let issuedToken: string;
         const existing = room.snapshot.players.find((p) => p.id === playerId);
         if (existing) {
+          const expectedToken = room.reconnectTokens.get(playerId);
+          if (!tokensMatch(expectedToken, msg.reconnectToken)) {
+            sendJson(ws, {
+              type: 'room:error',
+              message: 'Brak uprawnień do ponownego połączenia z tą sesją.',
+            });
+            return;
+          }
+          issuedToken = expectedToken!;
           existing.name = playerName;
           existing.connected = true;
         } else {
@@ -387,6 +490,8 @@ async function bootstrap() {
             });
             return;
           }
+          issuedToken = generateReconnectToken();
+          room.reconnectTokens.set(playerId, issuedToken);
           room.snapshot.players.push({
             id: playerId,
             name: playerName,
@@ -397,8 +502,19 @@ async function bootstrap() {
         }
 
         room.clients.set(playerId, ws);
-        clientMeta.set(ws, { roomCode: code, playerId });
-        sendJson(ws, { type: 'room:joined', code, playerId });
+        const currentMeta = clientMeta.get(ws);
+        clientMeta.set(ws, {
+          roomCode: code,
+          playerId,
+          msgCount: currentMeta?.msgCount ?? 1,
+          windowStart: currentMeta?.windowStart ?? Date.now(),
+        });
+        sendJson(ws, {
+          type: 'room:joined',
+          code,
+          playerId,
+          reconnectToken: issuedToken,
+        });
         broadcastRoom(room);
         return;
       }
@@ -487,24 +603,46 @@ async function bootstrap() {
             : null;
         if (!key || !decision) return;
 
+        // Validate overrideKey format `${playerId}::${categoryId}` against room entities
+        const parts = key.split('::');
+        if (parts.length !== 2 || !parts[0] || !parts[1]) return;
+        const [targetPlayerId, targetCategoryId] = parts;
+        const playerExists = room.snapshot.players.some(
+          (p) => p.id === targetPlayerId
+        );
+        const categoryExists = room.snapshot.categories.some(
+          (c) => c.id === targetCategoryId
+        );
+        if (!playerExists || !categoryExists) return;
+
         // Track per-player votes and let host confirm decisively
         if (!room.snapshot.disputeVotes[key]) {
           room.snapshot.disputeVotes[key] = {};
         }
         room.snapshot.disputeVotes[key][meta.playerId] = decision;
 
+        let overridesChanged = false;
         if (isHost) {
+          overridesChanged = room.snapshot.manualOverrides[key] !== decision;
           room.snapshot.manualOverrides[key] = decision;
         } else {
           const votes = Object.values(room.snapshot.disputeVotes[key]);
           const acceptedCount = votes.filter((v) => v === 'accepted').length;
           const rejectedCount = votes.filter((v) => v === 'rejected').length;
-          const needed = Math.floor(room.snapshot.players.length / 2) + 1;
+          const connectedCount = room.snapshot.players.filter(
+            (p) => p.connected !== false
+          ).length;
+          const needed = Math.floor(Math.max(1, connectedCount) / 2) + 1;
           if (acceptedCount >= needed) {
+            overridesChanged = room.snapshot.manualOverrides[key] !== 'accepted';
             room.snapshot.manualOverrides[key] = 'accepted';
           } else if (rejectedCount >= needed) {
+            overridesChanged = room.snapshot.manualOverrides[key] !== 'rejected';
             room.snapshot.manualOverrides[key] = 'rejected';
           }
+        }
+        if (overridesChanged) {
+          recomputeAndCommitRound(room);
         }
         broadcastRoom(room);
         return;
@@ -546,6 +684,9 @@ async function bootstrap() {
       if (!meta?.roomCode || !meta?.playerId) return;
       const room = rooms.get(meta.roomCode);
       if (!room) return;
+      // Ignore stale socket close if player already reconnected on a newer socket
+      if (room.clients.get(meta.playerId) !== ws) return;
+
       const player = room.snapshot.players.find((p) => p.id === meta.playerId);
       if (player) {
         player.connected = false;
