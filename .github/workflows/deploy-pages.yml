@@ -26,16 +26,22 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
-          fi
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
 
       - name: Type check
-        run: npm run lint
+        run: bun run lint
+
+      - name: Run tests
+        run: npm test
+
+      - name: Verify full server + frontend build
+        run: bun run build
 
       - name: Compute base path
         id: base
@@ -52,7 +58,7 @@ jobs:
         env:
           VITE_BASE_PATH: ${{ steps.base.outputs.path }}
           VITE_WS_URL: ${{ vars.VITE_WS_URL || '' }}
-        run: npm run build:pages
+        run: bun run build:pages
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

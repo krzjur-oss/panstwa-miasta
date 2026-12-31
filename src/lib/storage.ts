@@ -1,11 +1,10 @@
 import {
   Category,
-  DrawOrderMode,
   GameMode,
   LeaderboardEntry,
   LetterPoolConfig,
 } from '../types/game.ts';
-import { CLASSIC_POLISH_LETTERS } from './letterPool.ts';
+import { sanitizeLetterConfig } from './letterPool.ts';
 
 const KEYS = {
   leaderboard: 'pm_retro_leaderboard_v1',
@@ -21,13 +20,6 @@ const VALID_GAME_MODES: ReadonlySet<string> = new Set<GameMode>([
   'pass-and-play',
   'online',
   'bluetooth',
-]);
-
-const VALID_DRAW_ORDERS: ReadonlySet<string> = new Set<DrawOrderMode>([
-  'mixed',
-  'alternating',
-  'vowels-only',
-  'consonants-only',
 ]);
 
 const SAFE_CAT_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
@@ -94,35 +86,8 @@ function isValidCategory(value: unknown): value is Category {
   return true;
 }
 
-function getDefaultLetterConfig(): LetterPoolConfig {
-  return {
-    enabledLetters: [...CLASSIC_POLISH_LETTERS],
-    drawOrder: 'mixed',
-    strictPolishDiacritics: false,
-  };
-}
-
-function isValidLetterPoolConfig(value: unknown): value is LetterPoolConfig {
-  if (!isRecord(value)) return false;
-  if (
-    !Array.isArray(value.enabledLetters) ||
-    value.enabledLetters.length === 0 ||
-    !value.enabledLetters.every(
-      (ch) => typeof ch === 'string' && ch.trim().length === 1
-    )
-  ) {
-    return false;
-  }
-  if (
-    typeof value.drawOrder !== 'string' ||
-    !VALID_DRAW_ORDERS.has(value.drawOrder)
-  ) {
-    return false;
-  }
-  if (typeof value.strictPolishDiacritics !== 'boolean') {
-    return false;
-  }
-  return true;
+export function parseLetterConfig(value: unknown): LetterPoolConfig {
+  return sanitizeLetterConfig(value);
 }
 
 function safeRead(key: string): unknown {
@@ -197,24 +162,11 @@ export function saveMuted(muted: boolean) {
 
 export function loadLetterConfig(): LetterPoolConfig {
   const parsed = safeRead(KEYS.letterConfig);
-  if (!isValidLetterPoolConfig(parsed)) {
-    return getDefaultLetterConfig();
-  }
-  const normalizedLetters = Array.from(
-    new Set(parsed.enabledLetters.map((ch) => ch.trim().toLocaleUpperCase('pl-PL')))
-  ).filter((ch) => ch.length === 1);
-  if (normalizedLetters.length === 0) {
-    return getDefaultLetterConfig();
-  }
-  return {
-    enabledLetters: normalizedLetters,
-    drawOrder: parsed.drawOrder,
-    strictPolishDiacritics: parsed.strictPolishDiacritics,
-  };
+  return sanitizeLetterConfig(parsed);
 }
 
 export function saveLetterConfig(config: LetterPoolConfig) {
-  safeWrite(KEYS.letterConfig, config);
+  safeWrite(KEYS.letterConfig, sanitizeLetterConfig(config));
 }
 
 export function loadAutoSaveWords(): boolean {

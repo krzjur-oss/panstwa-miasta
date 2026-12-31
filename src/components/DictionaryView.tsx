@@ -232,6 +232,14 @@ export function DictionaryView({
         tone: 'ok',
         text: `Import zakończony: dodano ${res.addedCount} haseł, pominięto ${res.skippedCount} duplikatów.`,
       });
+    } catch (err) {
+      setFeedback({
+        tone: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Nie udało się zapisać zaimportowanych haseł.',
+      });
     } finally {
       setBusyImport(false);
     }

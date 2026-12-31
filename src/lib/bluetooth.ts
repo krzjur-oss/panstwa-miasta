@@ -1,4 +1,5 @@
 import { BluetoothSyncPacket } from '../types/game.ts';
+import { normalizePolishLetter } from './letterPool.ts';
 
 // Dokumentowany profil GATT do synchronizacji rundy Państwa Miasta.
 export const PM_SERVICE_UUID = '0000ff10-0000-1000-8000-00805f9b34fb';
@@ -19,7 +20,7 @@ const VALID_PACKET_TYPES = new Set([
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SAFE_KEY_RE = /^[a-zA-Z0-9_-]{1,48}$/;
 
-function sanitizeIncomingPacket(raw: unknown): BluetoothSyncPacket | null {
+export function sanitizeIncomingPacket(raw: unknown): BluetoothSyncPacket | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (typeof obj.type !== 'string' || !VALID_PACKET_TYPES.has(obj.type)) {
@@ -37,8 +38,10 @@ function sanitizeIncomingPacket(raw: unknown): BluetoothSyncPacket | null {
   if (typeof obj.roundNumber === 'number' && Number.isFinite(obj.roundNumber)) {
     out.roundNumber = Math.max(1, Math.min(20, Math.floor(obj.roundNumber)));
   }
-  if (typeof obj.letter === 'string' && obj.letter.trim().length === 1) {
-    out.letter = obj.letter.trim().toLocaleUpperCase('pl-PL');
+  if (obj.letter !== undefined) {
+    const normalized = normalizePolishLetter(obj.letter);
+    if (!normalized) return null;
+    out.letter = normalized;
   }
   if (obj.letterGroup === 'samogloska' || obj.letterGroup === 'spolgloska') {
     out.letterGroup = obj.letterGroup;

@@ -165,13 +165,25 @@ export function buildDynamicIndex(
   return index;
 }
 
+function getIndexedDbFactory(): IDBFactory | null {
+  if (typeof window !== 'undefined' && window.indexedDB) {
+    return window.indexedDB;
+  }
+  if (typeof globalThis !== 'undefined' && 'indexedDB' in globalThis) {
+    const candidate = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !window.indexedDB) {
+    const idb = getIndexedDbFactory();
+    if (!idb) {
       reject(new Error('Przeglądarka nie obsługuje IndexedDB.'));
       return;
     }
-    const req = window.indexedDB.open(DB_NAME, DB_VERSION);
+    const req = idb.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_WORDS)) {
@@ -184,7 +196,20 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_META, { keyPath: 'key' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onblocked = () => {
+      reject(
+        new Error(
+          'Baza słownika jest zablokowana przez inną kartę przeglądarki. Zamknij pozostałe karty i odśwież stronę.'
+        )
+      );
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+      };
+      resolve(db);
+    };
     req.onerror = () =>
       reject(req.error ?? new Error('Nie udało się otworzyć bazy IndexedDB.'));
   });
@@ -195,7 +220,8 @@ function readAllWordsFromDb(db: IDBDatabase): Promise<DictionaryEntry[]> {
     const tx = db.transaction(STORE_WORDS, 'readonly');
     const req = tx.objectStore(STORE_WORDS).getAll();
     req.onsuccess = () => resolve((req.result as DictionaryEntry[]) || []);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(req.error ?? new Error('Nie udało się odczytać słownika.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Transakcja odczytu została przerwana.'));
   });
 }
 
@@ -203,8 +229,9 @@ function readMeta(db: IDBDatabase, key: string): Promise<unknown> {
   return new Promise((resolve) => {
     const tx = db.transaction(STORE_META, 'readonly');
     const req = tx.objectStore(STORE_META).get(key);
-    req.onsuccess = () => resolve(req.result?.value);
+    req.onsuccess = () => resolve((req.result as { value?: unknown } | undefined)?.value);
     req.onerror = () => resolve(undefined);
+    tx.onabort = () => resolve(undefined);
   });
 }
 
@@ -213,7 +240,8 @@ function writeMeta(db: IDBDatabase, key: string, value: unknown): Promise<void> 
     const tx = db.transaction(STORE_META, 'readwrite');
     tx.objectStore(STORE_META).put({ key, value });
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error ?? new Error('Nie udało się zapisać metadanych słownika.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Transakcja zapisu metadanych została przerwana.'));
   });
 }
 
@@ -232,7 +260,8 @@ function putEntriesBatch(
       store.put(entry);
     }
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error ?? new Error('Nie udało się zapisać haseł w słowniku.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Transakcja zapisu haseł została przerwana.'));
   });
 }
 
@@ -240,8 +269,9 @@ const DICT_VERSION_KEY = 'dict_version';
 const CURRENT_DICT_VERSION = 2;
 
 export async function initializeDictionaryDb(): Promise<DictionaryEntry[]> {
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
+    db = await openDb();
     const seeded = await readMeta(db, 'seeded_v1');
     const dictVersion = await readMeta(db, DICT_VERSION_KEY);
     let entries = await readAllWordsFromDb(db);
@@ -264,15 +294,16 @@ export async function initializeDictionaryDb(): Promise<DictionaryEntry[]> {
       entries = merged;
     }
 
-    db.close();
     return entries.sort((a, b) =>
       a.word.localeCompare(b.word, 'pl-PL')
     );
   } catch {
-    // Graceful fallback in case IndexedDB is blocked (e.g. private iframe restriction)
+    // Graceful fallback in case IndexedDB is blocked or unavailable
     return buildBuiltInEntries().sort((a, b) =>
       a.word.localeCompare(b.word, 'pl-PL')
     );
+  } finally {
+    db?.close();
   }
 }
 
@@ -284,40 +315,45 @@ export async function addWordToDictionaryDb(
   const entry = buildEntry(categoryId, rawWord, source);
   if (!entry) return { entry: null, alreadyExists: false };
 
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
-    const exists = await new Promise<boolean>((resolve) => {
-      const tx = db.transaction(STORE_WORDS, 'readonly');
+    db = await openDb();
+    const exists = await new Promise<boolean>((resolve, reject) => {
+      const tx = db!.transaction(STORE_WORDS, 'readonly');
       const req = tx.objectStore(STORE_WORDS).get(entry.id);
       req.onsuccess = () => resolve(Boolean(req.result));
-      req.onerror = () => resolve(false);
+      req.onerror = () => reject(req.error ?? new Error('Nie udało się sprawdzić hasła.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Transakcja odczytu została przerwana.'));
     });
 
     if (exists) {
-      db.close();
       return { entry, alreadyExists: true };
     }
 
     await putEntriesBatch(db, [entry], false);
-    db.close();
     return { entry, alreadyExists: false };
   } catch {
     return { entry, alreadyExists: false };
+  } finally {
+    db?.close();
   }
 }
 
 export async function deleteWordFromDictionaryDb(id: string): Promise<void> {
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
+    db = await openDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_WORDS, 'readwrite');
+      const tx = db!.transaction(STORE_WORDS, 'readwrite');
       tx.objectStore(STORE_WORDS).delete(id);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error ?? new Error('Nie udało się usunąć hasła.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Transakcja usuwania została przerwana.'));
     });
-    db.close();
   } catch {
     // Ignore storage block gracefully
+  } finally {
+    db?.close();
   }
 }
 
@@ -326,8 +362,9 @@ export async function restoreBuiltInWordsDb(): Promise<{
   entries: DictionaryEntry[];
 }> {
   const builtIn = buildBuiltInEntries();
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
+    db = await openDb();
     const existing = await readAllWordsFromDb(db);
     const existingIds = new Set(existing.map((e) => e.id));
     const missing = builtIn.filter((b) => !existingIds.has(b.id));
@@ -335,8 +372,8 @@ export async function restoreBuiltInWordsDb(): Promise<{
       await putEntriesBatch(db, missing, false);
     }
     await writeMeta(db, 'seeded_v1', true);
+    await writeMeta(db, DICT_VERSION_KEY, CURRENT_DICT_VERSION);
     const updated = await readAllWordsFromDb(db);
-    db.close();
     return {
       addedCount: missing.length,
       entries: updated.sort((a, b) => a.word.localeCompare(b.word, 'pl-PL')),
@@ -346,6 +383,8 @@ export async function restoreBuiltInWordsDb(): Promise<{
       addedCount: 0,
       entries: builtIn.sort((a, b) => a.word.localeCompare(b.word, 'pl-PL')),
     };
+  } finally {
+    db?.close();
   }
 }
 
@@ -462,85 +501,258 @@ export function triggerFileDownload(
 
 // --- Import JSON / CSV / TXT ---
 
+const MAX_CAT_ID_LEN = 40;
+
 function slugifyCategoryId(name: string): string {
   const folded = foldWord(name)
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
-  return folded ? `custom_${folded}` : `custom_${Date.now().toString(36)}`;
+  const base = folded ? `custom_${folded}` : 'custom_kategoria';
+  return base.slice(0, MAX_CAT_ID_LEN).replace(/_+$/g, '') || 'custom_kategoria';
 }
 
-function splitCsvLine(line: string, delimiter: string): string[] {
-  const result: string[] = [];
-  let current = '';
+function allocateUniqueCategoryId(baseId: string, usedIds: Set<string>): string {
+  const cleanBase =
+    (baseId
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, MAX_CAT_ID_LEN)) || 'custom_kategoria';
+  const safeBase = RESERVED_KEYS.has(cleanBase) ? 'custom_kategoria' : cleanBase;
+
+  if (!usedIds.has(safeBase)) {
+    usedIds.add(safeBase);
+    return safeBase;
+  }
+
+  for (let counter = 2; counter < 10000; counter += 1) {
+    const suffix = `_${counter}`;
+    const trimmedBase = safeBase.slice(0, Math.max(1, MAX_CAT_ID_LEN - suffix.length));
+    const candidate = `${trimmedBase}${suffix}`;
+    if (!usedIds.has(candidate) && !RESERVED_KEYS.has(candidate)) {
+      usedIds.add(candidate);
+      return candidate;
+    }
+  }
+
+  const fallback = `custom_${Date.now().toString(36)}`.slice(0, MAX_CAT_ID_LEN);
+  usedIds.add(fallback);
+  return fallback;
+}
+
+function detectCsvDelimiter(content: string): ';' | ',' {
   let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
+  let semis = 0;
+  let commas = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
     if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
+      if (inQuotes && content[i + 1] === '"') {
         i += 1;
       } else {
         inQuotes = !inQuotes;
       }
-    } else if (ch === delimiter && !inQuotes) {
-      result.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
+    } else if (!inQuotes) {
+      if (ch === '\n' || ch === '\r') break;
+      if (ch === ';') semis += 1;
+      else if (ch === ',') commas += 1;
     }
   }
-  result.push(current.trim());
-  return result;
+  return semis > 0 || commas === 0 ? ';' : ',';
+}
+
+/**
+ * RFC 4180 compliant CSV parser supporting quoted fields, escaped quotes (""),
+ * embedded delimiters, and multiline quoted values. Throws readable Polish errors
+ * on unclosed or malformed quotes instead of silently truncating rows.
+ */
+function parseCsvRecords(content: string, delimiter: string): string[][] {
+  const records: string[][] = [];
+  let currentRow: string[] = [];
+  let currentField = '';
+  let inQuotes = false;
+  let fieldStartedQuoted = false;
+  let lineNumber = 1;
+  let quoteStartLine = 1;
+
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (content[i + 1] === '"') {
+          currentField += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+          // Reject trailing non-delimiter/non-newline garbage after closing quote
+          const next = content[i + 1];
+          if (
+            next !== undefined &&
+            next !== delimiter &&
+            next !== '\r' &&
+            next !== '\n' &&
+            next !== ' ' &&
+            next !== '\t'
+          ) {
+            throw new Error(
+              `Nieprawidłowy plik CSV: niepoprawny znak po cudzysłowie w wierszu ${lineNumber}.`
+            );
+          }
+          // Skip optional whitespace between closing quote and delimiter/newline
+          let j = i + 1;
+          while (content[j] === ' ' || content[j] === '\t') {
+            j += 1;
+          }
+          const afterWs = content[j];
+          if (
+            afterWs !== undefined &&
+            afterWs !== delimiter &&
+            afterWs !== '\r' &&
+            afterWs !== '\n'
+          ) {
+            throw new Error(
+              `Nieprawidłowy plik CSV: niepoprawny znak po cudzysłowie w wierszu ${lineNumber}.`
+            );
+          }
+          i = j - 1;
+        }
+      } else {
+        if (ch === '\n') lineNumber += 1;
+        currentField += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      if (currentField.trim().length > 0 || fieldStartedQuoted) {
+        throw new Error(
+          `Nieprawidłowy plik CSV: niepoprawny znak cudzysłowu w wierszu ${lineNumber}.`
+        );
+      }
+      currentField = '';
+      inQuotes = true;
+      fieldStartedQuoted = true;
+      quoteStartLine = lineNumber;
+      continue;
+    }
+
+    if (ch === delimiter) {
+      currentRow.push(currentField.trim());
+      currentField = '';
+      fieldStartedQuoted = false;
+      continue;
+    }
+
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && content[i + 1] === '\n') {
+        i += 1;
+      }
+      currentRow.push(currentField.trim());
+      currentField = '';
+      fieldStartedQuoted = false;
+      if (currentRow.some((col) => col.length > 0)) {
+        records.push(currentRow);
+      }
+      currentRow = [];
+      lineNumber += 1;
+      continue;
+    }
+
+    currentField += ch;
+  }
+
+  if (inQuotes) {
+    throw new Error(
+      `Nieprawidłowy plik CSV: niedomknięty cudzysłów rozpoczęty w wierszu ${quoteStartLine}.`
+    );
+  }
+
+  currentRow.push(currentField.trim());
+  if (currentRow.some((col) => col.length > 0)) {
+    records.push(currentRow);
+  }
+
+  return records;
 }
 
 function resolveCategoryByNameOrId(
   rawId: string | undefined,
   rawName: string | undefined,
   knownCategories: Category[],
-  discoveredNew: Map<string, Category>
+  discoveredNew: Map<string, Category>,
+  usedIds: Set<string>,
+  importedIdMap: Map<string, Category>
 ): { categoryId: string; categoryName: string } {
-  const searchName = (rawName || rawId || '').trim();
+  const cleanId = rawId?.trim() || undefined;
+  const searchName = (rawName || cleanId || '').trim();
   const normName = normWord(searchName);
   const foldedName = foldWord(searchName);
+  const hasExplicitName = Boolean(rawName && rawName.trim().length > 0);
 
-  const matchKnown = knownCategories.find(
-    (c) =>
-      (rawId && c.id === rawId) ||
-      normWord(c.name) === normName ||
-      foldWord(c.name) === foldedName ||
-      foldWord(c.id) === foldedName
-  );
+  // 1. Check existing custom/known categories without wrongly colliding distinct names that share a slug
+  const matchKnown = knownCategories.find((c) => {
+    if (normName && normWord(c.name) === normName) return true;
+    if (cleanId && c.id === cleanId) {
+      return !hasExplicitName || normWord(c.name) === normName || foldWord(c.name) === foldedName;
+    }
+    return false;
+  });
   if (matchKnown) {
     return { categoryId: matchKnown.id, categoryName: matchKnown.name };
   }
 
-  const stdMatch = STANDARD_CATEGORIES.find(
-    (c) =>
-      (rawId && c.id === rawId) ||
-      normWord(c.name) === normName ||
-      foldWord(c.name) === foldedName
-  );
+  // 2. Check standard categories (allows ASCII/diacritic-folded match like "Panstwo" -> "Państwo")
+  const stdMatch = STANDARD_CATEGORIES.find((c) => {
+    if (normName && (normWord(c.name) === normName || foldWord(c.name) === foldedName)) {
+      return true;
+    }
+    if (cleanId && c.id === cleanId) {
+      return !hasExplicitName || normWord(c.name) === normName || foldWord(c.name) === foldedName;
+    }
+    return false;
+  });
   if (stdMatch) {
     return { categoryId: stdMatch.id, categoryName: stdMatch.name };
   }
 
-  const key = foldedName || 'wlasna';
-  const existingNew = discoveredNew.get(key);
-  if (existingNew) {
-    return { categoryId: existingNew.id, categoryName: existingNew.name };
+  // 3. Check previously discovered category in this same import (by exact normalized name or rawId+name)
+  const nameKey = normName || 'wlasna';
+  const existingNewByName = discoveredNew.get(nameKey);
+  if (existingNewByName) {
+    if (cleanId) importedIdMap.set(`${cleanId}::${nameKey}`, existingNewByName);
+    return { categoryId: existingNewByName.id, categoryName: existingNewByName.name };
+  }
+  if (cleanId && !hasExplicitName) {
+    const byIdMatch = Array.from(discoveredNew.values()).find((c) => c.id === cleanId);
+    if (byIdMatch) {
+      return { categoryId: byIdMatch.id, categoryName: byIdMatch.name };
+    }
+  }
+  if (cleanId) {
+    const mapped = importedIdMap.get(`${cleanId}::${nameKey}`);
+    if (mapped) {
+      return { categoryId: mapped.id, categoryName: mapped.name };
+    }
   }
 
-  const displayName = searchName || 'Własna';
+  // 4. Allocate a strictly unique, safe ID across standard, existing custom, and newly discovered categories
+  const displayName = (searchName || 'Własna').slice(0, 28);
+  const preferredBase =
+    cleanId && cleanId.startsWith('custom_') && isSafeCategoryId(cleanId)
+      ? cleanId
+      : slugifyCategoryId(displayName);
+  const uniqueId = allocateUniqueCategoryId(preferredBase, usedIds);
+
   const newCat: Category = {
-    id:
-      rawId && rawId.startsWith('custom_') && isSafeCategoryId(rawId)
-        ? rawId
-        : slugifyCategoryId(displayName),
-    name: displayName.slice(0, 28),
+    id: uniqueId,
+    name: displayName,
     isStandard: false,
     description: 'Zaimportowana ze słownika',
   };
-  discoveredNew.set(key, newCat);
+  discoveredNew.set(nameKey, newCat);
+  if (cleanId) {
+    importedIdMap.set(`${cleanId}::${nameKey}`, newCat);
+  }
   return { categoryId: newCat.id, categoryName: newCat.name };
 }
 
@@ -550,6 +762,11 @@ export function parseDictionaryFile(
   existingEntries: DictionaryEntry[],
   knownCategories: Category[]
 ): DictionaryImportPreview {
+  const byteSize = new TextEncoder().encode(rawContent).byteLength;
+  if (byteSize > MAX_IMPORT_FILE_BYTES) {
+    throw new Error('Plik jest zbyt duży (maksymalny rozmiar to 5 MB).');
+  }
+
   const cleaned = rawContent.replace(/^\uFEFF/, '');
   const lowerName = fileName.toLowerCase();
   const trimmedStart = cleaned.trimStart();
@@ -563,20 +780,30 @@ export function parseDictionaryFile(
     format = 'txt';
   } else if (
     trimmedStart.startsWith('{') ||
-    /^\[\s*[\{\["]/.test(trimmedStart) && !/^\[[^\]\n]+\]\s*[\r\n]/.test(trimmedStart)
+    (/^\[\s*[\{\["]/.test(trimmedStart) && !/^\[[^\]\n]+\]\s*[\r\n]/.test(trimmedStart))
   ) {
     format = 'json';
   } else if (cleaned.includes(';')) {
     format = 'csv';
   }
 
+  const usedIds = new Set<string>([
+    ...STANDARD_CATEGORIES.map((c) => c.id),
+    ...knownCategories.map((c) => c.id),
+  ]);
   const discoveredNew = new Map<string, Category>();
+  const importedIdMap = new Map<string, Category>();
   const parsed: ParsedImportEntry[] = [];
   const warnings: string[] = [];
   const now = new Date().toISOString();
 
   if (format === 'json') {
-    const data = JSON.parse(cleaned) as unknown;
+    let data: unknown;
+    try {
+      data = JSON.parse(cleaned) as unknown;
+    } catch {
+      throw new Error('Nieprawidłowy plik JSON: błąd składni.');
+    }
     if (data && typeof data === 'object' && !Array.isArray(data)) {
       const obj = data as Partial<DictionaryExportPayload> & Record<string, unknown>;
       // Register custom categories from JSON metadata if present
@@ -586,14 +813,16 @@ export function parseDictionaryFile(
           const catName = cat.name.trim();
           if (!catName) continue;
           const catId = typeof cat.id === 'string' ? cat.id.trim() : undefined;
-          const res = resolveCategoryByNameOrId(
+          resolveCategoryByNameOrId(
             catId,
             catName,
             knownCategories,
-            discoveredNew
+            discoveredNew,
+            usedIds,
+            importedIdMap
           );
-          if (discoveredNew.has(foldWord(catName))) {
-            const cRef = discoveredNew.get(foldWord(catName))!;
+          const cRef = discoveredNew.get(normWord(catName));
+          if (cRef) {
             if (typeof cat.description === 'string') {
               cRef.description = cat.description.slice(0, 80);
             }
@@ -605,7 +834,6 @@ export function parseDictionaryFile(
                 .slice(0, 20);
             }
           }
-          void res;
         }
       }
 
@@ -627,7 +855,9 @@ export function parseDictionaryFile(
             catId,
             catName,
             knownCategories,
-            discoveredNew
+            discoveredNew,
+            usedIds,
+            importedIdMap
           );
           const src: DictionaryWordSource =
             item.source === 'built-in' || item.source === 'user' || item.source === 'imported'
@@ -653,7 +883,9 @@ export function parseDictionaryFile(
             catKey,
             catKey,
             knownCategories,
-            discoveredNew
+            discoveredNew,
+            usedIds,
+            importedIdMap
           );
           for (const rawWord of val) {
             if (parsed.length >= MAX_IMPORT_ENTRIES) break;
@@ -673,28 +905,32 @@ export function parseDictionaryFile(
       throw new Error('Nieprawidłowa struktura pliku JSON.');
     }
   } else if (format === 'csv') {
-    const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    if (lines.length === 0) {
+    const trimmed = cleaned.trim();
+    if (!trimmed) {
       throw new Error('Plik CSV jest pusty.');
     }
-    const delimiter = lines[0].includes(';') ? ';' : ',';
-    const firstCols = splitCsvLine(lines[0], delimiter).map((c) => foldWord(c));
+    const delimiter = detectCsvDelimiter(cleaned);
+    const rows = parseCsvRecords(cleaned, delimiter);
+    if (rows.length === 0) {
+      throw new Error('Plik CSV jest pusty.');
+    }
+    const firstCols = rows[0].map((c) => foldWord(c));
     const hasHeader =
       firstCols.includes('kategoria') || firstCols.includes('slowo') || firstCols.includes('word');
     const startIdx = hasHeader ? 1 : 0;
 
-    for (let i = startIdx; i < lines.length; i += 1) {
+    for (let i = startIdx; i < rows.length; i += 1) {
       if (parsed.length >= MAX_IMPORT_ENTRIES) {
         warnings.push(`Osiągnięto limit ${MAX_IMPORT_ENTRIES} haseł w jednym imporcie.`);
         break;
       }
-      const cols = splitCsvLine(lines[i], delimiter);
+      const cols = rows[i];
       if (cols.length < 2) {
         warnings.push(`Pominięto wiersz ${i + 1}: brak separatora.`);
         continue;
       }
       const catRaw = cols[0];
-      const wordRaw = cols[1].slice(0, MAX_WORD_LENGTH);
+      const wordRaw = cols[1].replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_WORD_LENGTH);
       const srcRaw = cols[2];
       if (!catRaw || wordRaw.length < 2) continue;
 
@@ -702,7 +938,9 @@ export function parseDictionaryFile(
         undefined,
         catRaw,
         knownCategories,
-        discoveredNew
+        discoveredNew,
+        usedIds,
+        importedIdMap
       );
       const src: DictionaryWordSource =
         srcRaw === 'built-in' ? 'built-in' : 'imported';
@@ -721,11 +959,17 @@ export function parseDictionaryFile(
       'rzecz',
       'Rzecz',
       knownCategories,
-      discoveredNew
+      discoveredNew,
+      usedIds,
+      importedIdMap
     );
     let sawHeader = false;
 
     for (const line of lines) {
+      if (parsed.length >= MAX_IMPORT_ENTRIES) {
+        warnings.push(`Osiągnięto limit ${MAX_IMPORT_ENTRIES} haseł w jednym imporcie.`);
+        break;
+      }
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) {
         continue;
@@ -737,7 +981,9 @@ export function parseDictionaryFile(
           undefined,
           headerMatch[1].trim(),
           knownCategories,
-          discoveredNew
+          discoveredNew,
+          usedIds,
+          importedIdMap
         );
         continue;
       }
@@ -749,12 +995,14 @@ export function parseDictionaryFile(
             undefined,
             catPart.trim(),
             knownCategories,
-            discoveredNew
+            discoveredNew,
+            usedIds,
+            importedIdMap
           );
           parsed.push({
             categoryId: resolved.categoryId,
             categoryName: resolved.categoryName,
-            word: wordPart.trim(),
+            word: wordPart.trim().slice(0, MAX_WORD_LENGTH),
             source: 'imported',
             createdAt: now,
           });
@@ -765,7 +1013,7 @@ export function parseDictionaryFile(
         parsed.push({
           categoryId: currentCat.categoryId,
           categoryName: currentCat.categoryName,
-          word: trimmed,
+          word: trimmed.slice(0, MAX_WORD_LENGTH),
           source: 'imported',
           createdAt: now,
         });
@@ -856,13 +1104,16 @@ export async function applyDictionaryImport(
     return { entries: existingEntries, addedCount: 0, skippedCount };
   }
 
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
+    db = await openDb();
     await putEntriesBatch(db, finalEntries, true);
     await writeMeta(db, 'seeded_v1', true);
-    db.close();
+    await writeMeta(db, DICT_VERSION_KEY, CURRENT_DICT_VERSION);
   } catch {
     // Fallback updates memory state cleanly even if IndexedDB is blocked
+  } finally {
+    db?.close();
   }
 
   return { entries: finalEntries, addedCount, skippedCount };
