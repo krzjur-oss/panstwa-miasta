@@ -6,12 +6,22 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')
+  ) as { version?: string };
+  const appVersion = typeof pkg.version === 'string' && pkg.version.trim()
+    ? pkg.version.trim()
+    : '0.0.0';
+
   const rawBase = (process.env.VITE_BASE_PATH || '/').trim() || '/';
   const withLeading = rawBase.startsWith('/') ? rawBase : `/${rawBase}`;
   const base = withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
 
   return {
     base,
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+    },
     plugins: [
       react(),
       tailwindcss(),

@@ -9,6 +9,7 @@ import {
   WaitingOthersView,
 } from './components/GamePlayViews.tsx';
 import { GameOverView } from './components/GameOverView.tsx';
+import { LegalDocsModal } from './components/LegalDocsModal.tsx';
 import { LobbyView } from './components/LobbyView.tsx';
 import { OfflineBanner } from './components/OfflineBanner.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
@@ -16,6 +17,12 @@ import { RankingView } from './components/RankingView.tsx';
 import { RoundReviewView } from './components/RoundReviewView.tsx';
 import { RulesView } from './components/RulesView.tsx';
 import { TopBar } from './components/TopBar.tsx';
+import { LEGAL_DOC_LINKS, LegalDocId } from './config/legalMeta.ts';
+import {
+  APP_DISPLAY_VERSION,
+  APP_RELEASE_STAGE,
+  APP_VERSION,
+} from './config/version.ts';
 import {
   DEFAULT_ACTIVE_CATEGORY_IDS,
   STANDARD_CATEGORIES,
@@ -96,6 +103,8 @@ function getOrCreateSessionPlayerId(): string {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('play');
+  const [openLegalDoc, setOpenLegalDoc] = useState<LegalDocId | null>(null);
+  const legalTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [muted, setMuted] = useState<boolean>(() => {
     const initial = loadMuted();
     soundEngine.setMuted(initial);
@@ -1177,11 +1186,33 @@ export default function App() {
       </main>
 
       <footer className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4 px-4 sm:px-6 lg:px-8 pb-6 text-xs text-[#4C4438]">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <span>Państwa Miasta</span>
+          <span
+            className="font-mono tabular-nums text-[#58606D]"
+            title={`Wersja ${APP_VERSION} (${APP_RELEASE_STAGE})`}
+          >
+            {APP_DISPLAY_VERSION}
+          </span>
           <span aria-hidden="true">·</span>
           <span>Działa offline (IndexedDB)</span>
           <PWAInstallButton />
+          <span aria-hidden="true" className="hidden sm:inline">·</span>
+          <nav aria-label="Dokumenty prawne" className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {(['privacy', 'terms', 'license'] as LegalDocId[]).map((docId) => (
+              <button
+                key={docId}
+                type="button"
+                onClick={(e) => {
+                  legalTriggerRef.current = e.currentTarget;
+                  setOpenLegalDoc(docId);
+                }}
+                className="underline-offset-2 hover:text-[#1E4D8C] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1E4D8C]"
+              >
+                {LEGAL_DOC_LINKS[docId].label}
+              </button>
+            ))}
+          </nav>
         </div>
 
         <div className="flex items-center gap-4">
@@ -1220,6 +1251,19 @@ export default function App() {
           </button>
         </div>
       </footer>
+
+      {openLegalDoc && (
+        <LegalDocsModal
+          activeDoc={openLegalDoc}
+          onSelectDoc={setOpenLegalDoc}
+          onClose={() => {
+            setOpenLegalDoc(null);
+            const trigger = legalTriggerRef.current;
+            legalTriggerRef.current = null;
+            window.setTimeout(() => trigger?.focus(), 0);
+          }}
+        />
+      )}
     </div>
   );
 }
